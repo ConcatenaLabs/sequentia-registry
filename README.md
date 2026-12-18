@@ -581,7 +581,9 @@ To move the pin, copy the file from the new commit and update `arca/PIN.json`.
   (`CONTRACT_MAP_URL`) to `/registry/contracts/index.minimal.json`, which names
   the template a Simplicity spend runs.
 - **Web wallet**: fetches `/registry/index.minimal.json` (override with
-  `window.SEQ_REGISTRY_URL`).
+  `window.SEQ_REGISTRY_URL`), and `POST`s `{ asset_id, contract }` to `/` right
+  after issuing an asset, retrying until electrs has indexed the issuance
+  transaction.
 - **Arca wallets**: `arca operators` lists `/operators`, checking every
   signature, and `arca join --from-registry <key>` joins one (the `arca`
   library's `bark::arca::registry`).
@@ -658,7 +660,7 @@ chain check still runs). To bypass both checks for a hand-approved entry, set
 | `SEQ_ELECTRS_URL` | `http://127.0.0.1:3003` | esplora-API base for on-chain lookups |
 | `REQUIRE_DOMAIN_PROOF` | `1` | require the `.well-known` proof (`0` to skip, testing only) |
 | `PROOF_FETCH_TIMEOUT` | `8000` | ms timeout for the domain-proof fetch |
-| `ADMIN_TOKEN` | (unset) | enables `POST /admin/seed`, `/admin/contracts` and `/admin/oracles` |
+| `ADMIN_TOKEN` | (unset) | enables `POST /admin/seed`, `/admin/contracts`, `/admin/oracles`, `/admin/operators` and `/admin/operators/<key>/check` (returns 403 when unset; never written to disk) |
 | `SEQC` | `seqc` | the pinned compiler's `seqc` binary, from `sequentia-contracts` at the commit in `contracts/PIN.json` |
 | `REQUIRE_COMPILE` | `1` | compile every template with `SEQC` before storing it (`0` stores it unverified, testing only) |
 | `CONTRACTS_CHAIN` | `sequentia-testnet` | the chain name, in a descriptor's `chains`, that instances are registered on |
@@ -698,16 +700,20 @@ Repo layout:
 - `contracts.js`: the contract templates, their instances and oracle keys, with
   BIP340 verification.
 - `contracts/`: the pinned JavaScript reader of `sequentia-contracts`
-  (`sequentia-address.mjs`, copied unchanged) and `PIN.json`, which names its
-  commit and hash, the pinned compiler and Sequentia's budget. To move the pin,
-  copy the reader from the new commit and update `PIN.json` and the fixtures.
+  (`sequentia-address.mjs`, copied unchanged), `oracle_bond/` (the pinned
+  oracle bond template descriptor and vectors, verified at startup so the
+  server refuses to start if its vectors do not reproduce), and `PIN.json`,
+  which names their commit and hashes, the pinned compiler and Sequentia's
+  budget. Never edit pinned copies directly; move the pin by copying from the
+  new commit and updating `PIN.json` and the fixtures.
 - `test/contracts.test.js`, with `test/fixtures/sequentia-contracts/`: the
   reader corpus and the templates it reads, copied from that commit.
 - `operators.js`: Arca operator records, their canonical form, their checks
   against an operator's info and the schedule that repeats them.
 - `templates.js` and `arca/`: the Arca leaf template list, rebuilt from the
   golden vectors copied unchanged from the arca repository
-  (`arca/vectors.json`) at the commit `arca/PIN.json` names.
+  (`arca/vectors.json`) at the commit `arca/PIN.json` names (never edit the
+  copy directly; move the pin instead).
 - `test/operators.test.js`, with `test/fixtures/arca/`: operator records
   against a stand-in operator, and a record signed by `arca-signer`.
 - `tools/operator-record.js`: writes an operator's unsigned record from its info.
@@ -726,6 +732,32 @@ SEQC=/path/to/seqc node --test test/*.test.js           # and the pinned compile
 node tools/succession-smoke.js                          # succession
 ```
 
-Without `SEQC` the compiler's tests are skipped. Verify asset changes with the
-smoke commands above (and, for verification-path changes, against a local
-electrs). Open PRs against the `main` branch.
+Without `SEQC` the compiler's tests are skipped. CI (`.github/workflows/tests.yml`)
+runs `node --test test/*.test.js` and `node tools/succession-smoke.js` on every
+pull request and on `main`. Verify asset changes with the smoke commands above
+(and, for verification-path changes, against a local electrs). Open PRs against
+the `main` branch.
+
+### Implementation notes
+
+- **Byte order and hashing**: three places in `server.js` convert byte order or
+  use double hashing, and getting any of them wrong breaks asset verification:
+  - `electrs` prints an issuance `contract_hash` as a uint256 in display
+    (reversed) order, whereas the on-chain commitment is
+    `SHA256(canonical JSON)` in natural order; `onChainContract()` reverses it
+    back to natural order.
+  - `deriveAssetId()` reverses the displayed issuance `txid` to internal byte
+    order on input, and reverses the derived asset id back to display order on
+    output.
+  - `SerializeHash` over the issuance outpoint (`txid || vout`) is a **double**
+    SHA-256, not a single SHA-256.
+- **Strict contract validation**: `validateContract()` rejects unknown keys
+  deliberately. Because the registry must accept the issuer's exact canonical
+  bytes to reproduce the on-chain `contract_hash`, never strip fields post hoc,
+  and widen or tighten accepted keys only intentionally.
+- **Audit-finding checks**: several validation and security checks in
+  `server.js` carry audit-finding labels in comments (`HIGH-4`, `HIGH-5`,
+  `MED-2`, `MED-3`). Keep them intact when editing verification or registration
+  code.
+- **Naming**: **Sequence** (ticker `SEQ`, `tSEQ` on testnet) is the native
+  token; **Sequentia** is the network.
