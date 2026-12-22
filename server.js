@@ -46,6 +46,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { URL } = require('url');
+const { schnorrVerify, liftX, int: bigIntFromBytes } = require('./contracts');
 
 const DIR = __dirname;
 const PORT = parseInt(process.env.PORT || '3005', 10);
@@ -57,12 +58,10 @@ const PROOF_TIMEOUT = parseInt(process.env.PROOF_FETCH_TIMEOUT || '8000', 10);
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';
 
 const ASSET_RE = /^[0-9a-f]{64}$/;
-const PUBKEY_RE = /^[0-9a-f]{66}$/; // 33-byte compressed pubkey
-const XONLY_RE = /^[0-9a-f]{64}$/;  // 32-byte x-only pubkey (OpenAMP enclave keys)
+const PUBKEY_RE = /^0[23][0-9a-f]{64}$/; // 33-byte compressed secp256k1 pubkey
+const XONLY_RE = /^[0-9a-f]{64}$/;       // 32-byte x-only pubkey (BIP340 / OpenAMP enclave keys)
 const TICKER_RE = /^[A-Za-z0-9.\-]{1,12}$/; // allow mixed case (e.g. tSEQ, tBTC)
 const DOMAIN_RE = /^(?=.{1,253}$)([a-z0-9](-?[a-z0-9])*\.)+[a-z]{2,}$/i;
-
-fs.mkdirSync(DB_DIR, { recursive: true });
 
 // ---------- contract hashing (canonical JSON; issuers must match this) ----------
 // Canonical JSON: object keys sorted lexicographically, no insignificant
@@ -181,11 +180,15 @@ function validateContract(c) {
   if (!Number.isInteger(c.precision) || c.precision < 0 || c.precision > 8) errs.push('precision: integer 0..8');
   if (!c.entity || typeof c.entity !== 'object' || typeof c.entity.domain !== 'string' || !DOMAIN_RE.test(c.entity.domain))
     errs.push('entity.domain: valid domain');
-  // issuer_pubkey may be a 33-byte compressed key or, for OpenAMP restricted
-  // assets whose enclave keys are BIP340 x-only, a 32-byte x-only key.
-  if (typeof c.issuer_pubkey !== 'string' || !(PUBKEY_RE.test(c.issuer_pubkey) || XONLY_RE.test(c.issuer_pubkey)))
+  // issuer_pubkey may be a 33-byte compressed key or, for OpenAMP / Taproot
+  // issuers whose keys are BIP340 x-only, a 32-byte x-only key.
+  if (typeof c.issuer_pubkey !== 'string' || !(PUBKEY_RE.test(c.issuer_pubkey) || XONLY_RE.test(c.issuer_pubkey))) {
     errs.push('issuer_pubkey: 33-byte compressed or 32-byte x-only hex');
-  else if (/^(?:[0-9a-f]{2})?0{64}$/i.test(c.issuer_pubkey)) errs.push('issuer_pubkey: must not have an all-zeros X coordinate (placeholder)');
+  } else {
+    const xHex = c.issuer_pubkey.length === 66 ? c.issuer_pubkey.slice(2) : c.issuer_pubkey;
+    if (/^0{64}$/.test(xHex)) errs.push('issuer_pubkey: must not have an all-zeros X coordinate (placeholder)');
+    else if (!liftX(BigInt('0x' + xHex))) errs.push('issuer_pubkey: not a valid secp256k1 public key');
+  }
   if (c.version !== 0) errs.push('version: must be 0');
   // Optional OpenAMP block: marks the asset as issuer-governed (restricted)
   // and points wallets at the policy server that verifies the binding and
@@ -282,67 +285,158 @@ function validateOpenAmp(o) {
 // ---------- SSRF guard (MED-2) ----------
 const dns = require('dns');
 const net = require('net');
+
+// Separate IPv4 and IPv6 BlockLists: Node's BlockList maps IPv4 checks through
+// ::ffff:0:0/96 internally, so keeping IPv6 translation prefixes in a dedicated
+// IPv6 table blocks ::ffff:x.y.z.w without shadowing public IPv4 addresses.
+const BLOCKED_IPV4 = new net.BlockList();
+for (const [addr, prefix] of [
+  ['0.0.0.0', 8],          // unspecified / "this network"
+  ['10.0.0.0', 8],         // RFC 1918 private
+  ['100.64.0.0', 10],      // RFC 6598 CGNAT
+  ['127.0.0.0', 8],        // loopback
+  ['169.254.0.0', 16],     // RFC 3927 link-local + 169.254.169.254 metadata
+  ['172.16.0.0', 12],      // RFC 1918 private
+  ['192.0.0.0', 24],       // IETF protocol assignments
+  ['192.0.2.0', 24],       // TEST-NET-1 documentation
+  ['192.88.99.0', 24],     // deprecated 6to4 relay anycast
+  ['192.168.0.0', 16],     // RFC 1918 private
+  ['198.18.0.0', 15],      // benchmarking
+  ['198.51.100.0', 24],    // TEST-NET-2 documentation
+  ['203.0.113.0', 24],    // TEST-NET-3 documentation
+  ['224.0.0.0', 4],        // multicast
+  ['240.0.0.0', 4],        // reserved + 255.255.255.255 broadcast
+]) BLOCKED_IPV4.addSubnet(addr, prefix, 'ipv4');
+
+const BLOCKED_IPV6 = new net.BlockList();
+for (const [addr, prefix] of [
+  ['::', 128],             // unspecified
+  ['::1', 128],            // loopback
+  ['::', 96],              // deprecated IPv4-compatible (e.g. ::127.0.0.1)
+  ['::ffff:0:0', 96],      // IPv4-mapped
+  ['::ffff:0:0:0', 96],    // SIIT IPv4-translated
+  ['64:ff9b::', 96],       // NAT64 well-known prefix
+  ['64:ff9b:1::', 48],     // NAT64 local-use translation
+  ['100::', 64],           // discard-only
+  ['2001::', 23],          // IETF protocol assignments (Teredo 2001::/32, benchmarking 2001:2::/48, ORCHID)
+  ['2001:db8::', 32],      // documentation
+  ['2002::', 16],          // 6to4
+  ['2620:4f:8000::', 48],  // Direct Delegation AS112
+  ['3fff::', 20],          // documentation
+  ['5f00::', 16],          // SRv6 SIDs
+  ['fc00::', 7],           // unique-local (fc00:: - fdff::)
+  ['fe80::', 10],          // link-local (fe80:: - febf::)
+  ['fec0::', 10],          // deprecated site-local
+  ['ff00::', 8],           // multicast
+  ['0000::', 3],           // non-global-unicast reserved (0000:: - 1fff::)
+  ['4000::', 2],           // non-global-unicast reserved (4000:: - 7fff::)
+  ['8000::', 1],           // non-global-unicast reserved (8000:: - ffff::)
+]) BLOCKED_IPV6.addSubnet(addr, prefix, 'ipv6');
+
+function stripIpv6Brackets(host) {
+  return (typeof host === 'string' && host.startsWith('[') && host.endsWith(']')) ? host.slice(1, -1) : host;
+}
+
 // True if the literal IP is loopback / private / link-local / CGNAT / metadata /
-// otherwise not a routable public address that an issuer domain should resolve to.
-function isBlockedIp(ip) {
-  if (net.isIPv4(ip)) {
-    const o = ip.split('.').map(Number);
-    if (o[0] === 0) return true;                              // 0.0.0.0/8
-    if (o[0] === 10) return true;                             // 10/8 private
-    if (o[0] === 127) return true;                            // loopback
-    if (o[0] === 169 && o[1] === 254) return true;            // link-local + 169.254.169.254 metadata
-    if (o[0] === 172 && o[1] >= 16 && o[1] <= 31) return true; // 172.16/12 private
-    if (o[0] === 192 && o[1] === 168) return true;            // 192.168/16 private
-    if (o[0] === 192 && o[1] === 0 && o[2] === 0) return true; // 192.0.0/24
-    if (o[0] === 100 && o[1] >= 64 && o[1] <= 127) return true; // 100.64/10 CGNAT
-    if (o[0] >= 224) return true;                             // multicast/reserved/broadcast
-    return false;
-  }
-  if (net.isIPv6(ip)) {
-    const lc = ip.toLowerCase();
-    if (lc === '::1' || lc === '::') return true;             // loopback / unspecified
-    if (lc.startsWith('fe80')) return true;                   // link-local
-    if (lc.startsWith('fc') || lc.startsWith('fd')) return true; // unique-local fc00::/7
-    if (lc.startsWith('::ffff:')) {                           // IPv4-mapped
-      const v4 = lc.slice(7);
-      if (net.isIPv4(v4)) return isBlockedIp(v4);
-    }
-    return false;
-  }
+// translation / multicast / documentation / otherwise not globally routable unicast.
+function isBlockedIp(raw) {
+  if (typeof raw !== 'string') return true;
+  const ip = stripIpv6Brackets(raw);
+  if (!ip || ip.includes('%')) return true;
+  const family = net.isIP(ip);
+  if (family === 4) return BLOCKED_IPV4.check(ip, 'ipv4');
+  if (family === 6) return BLOCKED_IPV6.check(ip, 'ipv6');
   return true; // unparseable -> block
 }
+
 function assertPublicHost(hostname) {
   return new Promise((resolve, reject) => {
-    if (net.isIP(hostname)) {
-      return isBlockedIp(hostname) ? reject(new Error('refusing to fetch a non-public address')) : resolve();
+    const bare = stripIpv6Brackets(hostname);
+    if (!bare || typeof bare !== 'string') return reject(new Error('bad host'));
+    const family = net.isIP(bare);
+    if (family) {
+      return isBlockedIp(bare)
+        ? reject(new Error('refusing to fetch a non-public address'))
+        : resolve([{ address: bare, family }]);
     }
-    dns.lookup(hostname, { all: true }, (err, addrs) => {
+    dns.lookup(bare, { all: true }, (err, addrs) => {
       if (err) return reject(new Error('dns lookup failed'));
       if (!addrs || !addrs.length) return reject(new Error('dns lookup empty'));
-      for (const a of addrs) if (isBlockedIp(a.address)) return reject(new Error('domain resolves to a non-public address'));
-      resolve();
+      const pinned = [];
+      for (const a of addrs) {
+        const addr = a && typeof a.address === 'string' ? a.address : '';
+        const fam = net.isIP(addr);
+        if ((fam !== 4 && fam !== 6) || isBlockedIp(addr)) {
+          return reject(new Error('domain resolves to a non-public address'));
+        }
+        pinned.push({ address: addr, family: fam });
+      }
+      resolve(pinned);
     });
   });
 }
 
 // ---------- tiny fetch (http/https GET -> {status, body, contentType}) ----------
 // opts.trusted=true skips the SSRF guard (used only for the operator-configured
-// electrs endpoint, which is expected to be loopback/private). Untrusted fetches
-// (issuer domain proofs) always go through the guard.
+// electrs endpoint or OPERATORS_LOCAL=1, which are expected to be loopback/private).
+// Untrusted fetches require https on standard port 443, pin the validated IP(s)
+// via a custom lookup callback so no second DNS resolution can rebind, and refuse
+// redirects rather than following them to unvalidated targets.
 async function fetchUrl(u, timeout = PROOF_TIMEOUT, opts = {}) {
   let url;
   try { url = new URL(u); } catch (e) { throw new Error('bad url'); }
   if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new Error('unsupported url scheme');
-  // SSRF guard: never fetch loopback/private/link-local/metadata addresses.
-  if (!opts.trusted) await assertPublicHost(url.hostname);
+  const bareHost = stripIpv6Brackets(url.hostname);
+  let pinned = null;
+  if (!opts.trusted) {
+    if (url.protocol !== 'https:') throw new Error('refusing to fetch over non-https scheme');
+    if (url.username || url.password) throw new Error('refusing to fetch URL with credentials');
+    if (net.isIP(bareHost) && isBlockedIp(bareHost)) throw new Error('refusing to fetch a non-public address');
+    if (url.port !== '') throw new Error('refusing to fetch a non-standard port');
+    pinned = await assertPublicHost(url.hostname);
+  }
   return new Promise((resolve, reject) => {
     const mod = url.protocol === 'https:' ? https : http;
-    const req = mod.get(url, res => {
-      let data = '';
-      res.on('data', d => { data += d; if (data.length > 1_000_000) req.destroy(); });
-      res.on('end', () => resolve({ status: res.statusCode, body: data, contentType: res.headers['content-type'] || '' }));
+    const reqOpts = {};
+    if (!opts.trusted) {
+      reqOpts.agent = false;
+      if (url.protocol === 'https:' && !net.isIP(bareHost)) reqOpts.servername = bareHost;
+      reqOpts.lookup = (_host, lookupOpts, cb) => {
+        if (typeof lookupOpts === 'function') { cb = lookupOpts; lookupOpts = {}; }
+        if (lookupOpts && lookupOpts.all) return process.nextTick(cb, null, pinned);
+        const fam = lookupOpts && (lookupOpts.family === 'IPv4' ? 4 : lookupOpts.family === 'IPv6' ? 6 : lookupOpts.family);
+        const pick = (fam === 4 || fam === 6) ? pinned.find(a => a.family === fam) : pinned[0];
+        if (!pick) return process.nextTick(cb, Object.assign(new Error('no pinned address for requested family'), { code: 'ENOTFOUND' }));
+        return process.nextTick(cb, null, pick.address, pick.family);
+      };
+    }
+    let settled = false;
+    const fail = err => { if (!settled) { settled = true; reject(err); } };
+    const req = mod.get(url, reqOpts, res => {
+      if (!opts.trusted && res.statusCode >= 300 && res.statusCode < 400) {
+        res.resume();
+        req.destroy();
+        return fail(new Error(`redirect refused (HTTP ${res.statusCode})`));
+      }
+      const chunks = [];
+      let total = 0;
+      res.on('data', d => {
+        total += d.length;
+        if (total > 1_000_000) {
+          req.destroy(new Error('response body too large'));
+          return;
+        }
+        chunks.push(d);
+      });
+      res.on('error', fail);
+      res.on('end', () => {
+        if (!settled) {
+          settled = true;
+          resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8'), contentType: res.headers['content-type'] || '' });
+        }
+      });
     });
-    req.on('error', reject);
+    req.on('error', fail);
     req.setTimeout(timeout, () => req.destroy(new Error('timeout')));
   });
 }
@@ -353,11 +447,15 @@ async function onChainContract(assetId) {
   const a = await fetchUrl(`${ELECTRS}/asset/${assetId}`, PROOF_TIMEOUT, { trusted: true });
   if (a.status !== 200) throw httpErr(400, `asset ${assetId} not found on chain (electrs ${a.status})`);
   const asset = JSON.parse(a.body);
+  if (asset.status && asset.status.confirmed === false)
+    throw httpErr(400, 'issuance tx is not yet confirmed on chain');
   const itx = asset.issuance_txin;
   if (!itx || !itx.txid) throw httpErr(400, 'asset has no issuance on chain');
   const t = await fetchUrl(`${ELECTRS}/tx/${itx.txid}`, PROOF_TIMEOUT, { trusted: true });
   if (t.status !== 200) throw httpErr(400, `issuance tx not found (electrs ${t.status})`);
   const tx = JSON.parse(t.body);
+  if (!tx.status || tx.status.confirmed !== true)
+    throw httpErr(400, 'issuance tx is not yet confirmed on chain');
   const vin = (tx.vin || [])[itx.vin];
   const iss = vin && vin.issuance;
   if (!iss) throw httpErr(400, 'issuance input not found in issuance tx');
@@ -491,8 +589,10 @@ function successionMessage(assetId, newContract) {
 // Build an SPKI DER around a compressed secp256k1 point so Node's own crypto
 // can verify with it; this repo has no dependencies to lean on.
 function spkiFromCompressedPubkey(hex) {
+  if (typeof hex !== 'string' || !/^[0-9a-f]{66}$/i.test(hex)) {
+    throw httpErr(400, 'issuer_pubkey must be a 33-byte compressed or 32-byte x-only key to authorize a succession');
+  }
   const pub = Buffer.from(hex, 'hex');
-  if (pub.length !== 33) throw httpErr(400, 'issuer_pubkey must be a 33-byte compressed key to authorize a succession');
   const algo = Buffer.from('301006072a8648ce3d020106052b8104000a', 'hex'); // ecPublicKey + secp256k1
   const bits = Buffer.concat([Buffer.from([0x03, pub.length + 1, 0x00]), pub]);
   const inner = Buffer.concat([algo, bits]);
@@ -500,6 +600,17 @@ function spkiFromCompressedPubkey(hex) {
 }
 
 function verifySuccessionSignature(pubkeyHex, message, sigHex) {
+  if (typeof sigHex !== 'string' || !sigHex.length || sigHex.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(sigHex)) {
+    throw httpErr(400, 'signature: hex expected');
+  }
+  const sig = Buffer.from(sigHex, 'hex');
+  if (typeof pubkeyHex === 'string' && XONLY_RE.test(pubkeyHex.toLowerCase())) {
+    const pub = Buffer.from(pubkeyHex, 'hex');
+    if (!liftX(bigIntFromBytes(pub))) throw httpErr(400, 'issuer_pubkey is not a usable secp256k1 key');
+    if (sig.length !== 64) return false;
+    const digest = crypto.createHash('sha256').update(message, 'utf8').digest();
+    return schnorrVerify(pub, digest, sig);
+  }
   let key;
   try {
     key = crypto.createPublicKey({ key: spkiFromCompressedPubkey(pubkeyHex), format: 'der', type: 'spki' });
@@ -507,9 +618,11 @@ function verifySuccessionSignature(pubkeyHex, message, sigHex) {
     if (e.status) throw e;
     throw httpErr(400, `issuer_pubkey is not a usable secp256k1 key: ${e.message}`);
   }
-  const sig = Buffer.from(String(sigHex), 'hex');
-  if (!sig.length) throw httpErr(400, 'signature: DER hex expected');
-  return crypto.verify('sha256', Buffer.from(message, 'utf8'), key, sig);
+  try {
+    return crypto.verify('sha256', Buffer.from(message, 'utf8'), key, sig);
+  } catch (e) {
+    return false;
+  }
 }
 
 // Replace an entry's display metadata, keeping its chain-verified original.
@@ -589,11 +702,17 @@ function fullIndex() { const out = {}; for (const e of allEntries()) out[e.asset
 function httpErr(status, message) { const e = new Error(message); e.status = status; return e; }
 
 // ---------- ticker uniqueness (HIGH-4) ----------
-// Tickers are claimed first-come; comparison is case-insensitive. These legacy
-// demo tickers are reserved so no later registration can squat on them (their
-// own seeded entries are the only holders).
+// Tickers are claimed first-come; comparison is case-insensitive. Canonical
+// network/native tickers and legacy demo tickers are reserved so no registration
+// can squat on them (seeded entries remain their sole holders).
+const DEFAULT_RESERVED_TICKERS = [
+  'SEQ', 'BTC', 'SBTC', 'tSEQ', 'tBTC', 'tSBTC',
+  'USDX', 'EURX', 'GOLD', 'WBTC', 'SILVR', 'OILX',
+];
 const RESERVED_TICKERS = new Set(
-  ['tSEQ', 'USDX', 'EURX', 'GOLD', 'WBTC', 'SILVR', 'OILX'].map(t => t.toLowerCase())
+  DEFAULT_RESERVED_TICKERS
+    .concat((process.env.RESERVED_TICKERS || '').split(',').map(t => t.trim()).filter(Boolean))
+    .map(t => t.toLowerCase())
 );
 // Returns the asset_id currently holding `ticker` (case-insensitive), or null.
 function tickerOwner(ticker) {
@@ -791,84 +910,109 @@ function readBody(req, limit = 256 * 1024) {
   });
 }
 
-// The contracts collection and oracle key records (contracts.js).
-const contracts = require('./contracts').init({
-  DB_DIR, ELECTRS, REQUIRE_DOMAIN_PROOF, DOMAIN_RE, fetchUrl, verifyProofLine, httpErr, canonicalize,
-});
-const isAdmin = req => !!ADMIN_TOKEN && req.headers.authorization === `Bearer ${ADMIN_TOKEN}`;
-// The Arca leaf template list (templates.js), rebuilt from the pinned vectors
-// at start; a copy that does not rebuild stops the registry.
-const arcaTemplates = require('./templates').load();
-// Arca operator records (operators.js).
-const operators = require('./operators').init({
-  DB_DIR, REQUIRE_DOMAIN_PROOF, DOMAIN_RE, fetchUrl, verifyProofLine, httpErr,
-  templateNames: () => arcaTemplates.templates.map(t => t.name),
-});
+function createServer({ contracts, isAdmin, arcaTemplates, operators }) {
+  return http.createServer(async (req, res) => {
+    try {
+      const u = new URL(req.url, `http://localhost:${PORT}`);
+      const p = u.pathname.replace(/\/+$/, '') || '/';
+      if (req.method === 'OPTIONS') return send(res, 204, '');
 
-const server = http.createServer(async (req, res) => {
-  try {
-    const u = new URL(req.url, `http://localhost:${PORT}`);
-    const p = u.pathname.replace(/\/+$/, '') || '/';
-    if (req.method === 'OPTIONS') return send(res, 204, '');
+      if (await contracts.route(req, p, (status, obj) => send(res, status, obj),
+        async () => {
+          // A template is a descriptor, its sources and its vectors: allow more.
+          const text = await readBody(req, 1024 * 1024);
+          try { return JSON.parse(text || '{}'); } catch (e) { throw httpErr(400, 'the body is not JSON'); }
+        }, () => isAdmin(req))) return;
 
-    if (await contracts.route(req, p, (status, obj) => send(res, status, obj),
-      async () => {
-        // A template is a descriptor, its sources and its vectors: allow more.
-        const text = await readBody(req, 1024 * 1024);
-        try { return JSON.parse(text || '{}'); } catch (e) { throw httpErr(400, 'the body is not JSON'); }
-      }, () => isAdmin(req))) return;
+      if (await operators.route(req, p, (status, obj) => send(res, status, obj),
+        async () => {
+          const text = await readBody(req, 64 * 1024);
+          try { return JSON.parse(text || '{}'); } catch (e) { throw httpErr(400, 'the body is not JSON'); }
+        }, () => isAdmin(req))) return;
+      if (req.method === 'GET' && p === '/templates') return send(res, 200, arcaTemplates);
 
-    if (await operators.route(req, p, (status, obj) => send(res, status, obj),
-      async () => {
-        const text = await readBody(req, 64 * 1024);
-        try { return JSON.parse(text || '{}'); } catch (e) { throw httpErr(400, 'the body is not JSON'); }
-      }, () => isAdmin(req))) return;
-    if (req.method === 'GET' && p === '/templates') return send(res, 200, arcaTemplates);
+      if (req.method === 'GET' && p === '/') return send(res, 200, allEntries());
+      if (req.method === 'GET' && p === '/index.json') return send(res, 200, fullIndex());
+      if (req.method === 'GET' && p === '/index.minimal.json') return send(res, 200, minimalIndex());
+      if (req.method === 'GET' && p === '/health') return send(res, 200, { ok: true, count: listIds().length, electrs: ELECTRS });
 
-    if (req.method === 'GET' && p === '/') return send(res, 200, allEntries());
-    if (req.method === 'GET' && p === '/index.json') return send(res, 200, fullIndex());
-    if (req.method === 'GET' && p === '/index.minimal.json') return send(res, 200, minimalIndex());
-    if (req.method === 'GET' && p === '/health') return send(res, 200, { ok: true, count: listIds().length, electrs: ELECTRS });
+      const m = p.match(/^\/([0-9a-f]{64})$/);
+      if (req.method === 'GET' && m) {
+        const e = readEntry(m[1]);
+        return e ? send(res, 200, e) : send(res, 404, { error: 'not found' });
+      }
 
-    const m = p.match(/^\/([0-9a-f]{64})$/);
-    if (req.method === 'GET' && m) {
-      const e = readEntry(m[1]);
-      return e ? send(res, 200, e) : send(res, 404, { error: 'not found' });
+      // POST /  { asset_id, contract }  -> verify (chain + domain) and register
+      if (req.method === 'POST' && p === '/') {
+        const body = JSON.parse((await readBody(req)) || '{}');
+        const entry = await register(body.asset_id, body.contract, {});
+        console.log(`[registry] registered ${entry.asset_id} (${entry.contract.ticker}) verified=${entry.verified}`);
+        return send(res, 200, entry);
+      }
+
+      // POST /succeed  { asset_id, contract, signature }
+      // Hand an asset's public identity to a successor: the current issuer signs
+      // the new contract, the successor's domain serves the proof. The asset id,
+      // its original contract and its on-chain binding are untouched.
+      if (req.method === 'POST' && p === '/succeed') {
+        const body = JSON.parse((await readBody(req)) || '{}');
+        const entry = await succeed(body.asset_id, body.contract, body.signature);
+        const last = entry.successions[entry.successions.length - 1];
+        console.log(`[registry] succeeded ${entry.asset_id}: ${last.from.ticker} (${last.from.domain}) -> ${last.to.ticker} (${last.to.domain})`);
+        return send(res, 200, entry);
+      }
+
+      // POST /admin/seed  (bearer ADMIN_TOKEN) { asset_id, contract, skipDomain? } -> legacy/no-chain entry
+      if (req.method === 'POST' && p === '/admin/seed') {
+        if (!isAdmin(req)) return send(res, 403, { error: 'forbidden' });
+        const body = JSON.parse((await readBody(req)) || '{}');
+        const entry = await register(body.asset_id, body.contract, { legacy: true, skipDomain: true });
+        return send(res, 200, entry);
+      }
+
+      return send(res, 404, { error: 'not found' });
+    } catch (e) {
+      send(res, e.status || 500, { error: e.message });
     }
+  });
+}
 
-    // POST /  { asset_id, contract }  -> verify (chain + domain) and register
-    if (req.method === 'POST' && p === '/') {
-      const body = JSON.parse((await readBody(req)) || '{}');
-      const entry = await register(body.asset_id, body.contract, {});
-      console.log(`[registry] registered ${entry.asset_id} (${entry.contract.ticker}) verified=${entry.verified}`);
-      return send(res, 200, entry);
-    }
+if (require.main === module) {
+  fs.mkdirSync(DB_DIR, { recursive: true });
+  // The contracts collection and oracle key records (contracts.js).
+  const contracts = require('./contracts').init({
+    DB_DIR, ELECTRS, REQUIRE_DOMAIN_PROOF, DOMAIN_RE, fetchUrl, verifyProofLine, httpErr, canonicalize,
+  });
+  const isAdmin = req => !!ADMIN_TOKEN && req.headers.authorization === `Bearer ${ADMIN_TOKEN}`;
+  // The Arca leaf template list (templates.js), rebuilt from the pinned vectors
+  // at start; a copy that does not rebuild stops the registry.
+  const arcaTemplates = require('./templates').load();
+  // Arca operator records (operators.js).
+  const operators = require('./operators').init({
+    DB_DIR, REQUIRE_DOMAIN_PROOF, DOMAIN_RE, fetchUrl, verifyProofLine, httpErr,
+    templateNames: () => arcaTemplates.templates.map(t => t.name),
+  });
+  const server = createServer({ contracts, isAdmin, arcaTemplates, operators });
+  loadSeed();
+  contracts.readerReady.then(() => server.listen(PORT, () => console.log(`[registry] Sequentia Asset Registry on :${PORT} (electrs ${ELECTRS}, db ${DB_DIR}, domain-proof=${REQUIRE_DOMAIN_PROOF})`)));
+}
 
-    // POST /succeed  { asset_id, contract, signature }
-    // Hand an asset's public identity to a successor: the current issuer signs
-    // the new contract, the successor's domain serves the proof. The asset id,
-    // its original contract and its on-chain binding are untouched.
-    if (req.method === 'POST' && p === '/succeed') {
-      const body = JSON.parse((await readBody(req)) || '{}');
-      const entry = await succeed(body.asset_id, body.contract, body.signature);
-      const last = entry.successions[entry.successions.length - 1];
-      console.log(`[registry] succeeded ${entry.asset_id}: ${last.from.ticker} (${last.from.domain}) -> ${last.to.ticker} (${last.to.domain})`);
-      return send(res, 200, entry);
-    }
-
-    // POST /admin/seed  (bearer ADMIN_TOKEN) { asset_id, contract, skipDomain? } -> legacy/no-chain entry
-    if (req.method === 'POST' && p === '/admin/seed') {
-      if (!isAdmin(req)) return send(res, 403, { error: 'forbidden' });
-      const body = JSON.parse((await readBody(req)) || '{}');
-      const entry = await register(body.asset_id, body.contract, { legacy: true, skipDomain: true });
-      return send(res, 200, entry);
-    }
-
-    return send(res, 404, { error: 'not found' });
-  } catch (e) {
-    send(res, e.status || 500, { error: e.message });
-  }
-});
-
-loadSeed();
-contracts.readerReady.then(() => server.listen(PORT, () => console.log(`[registry] Sequentia Asset Registry on :${PORT} (electrs ${ELECTRS}, db ${DB_DIR}, domain-proof=${REQUIRE_DOMAIN_PROOF})`)));
+module.exports = {
+  canonicalize,
+  contractHash,
+  deriveAssetId,
+  validateContract,
+  isBlockedIp,
+  assertPublicHost,
+  fetchUrl,
+  onChainContract,
+  verifyDomainProof,
+  verifyProofLine,
+  SUCCESSION_PREFIX,
+  successionMessage,
+  spkiFromCompressedPubkey,
+  verifySuccessionSignature,
+  DEFAULT_RESERVED_TICKERS,
+  RESERVED_TICKERS,
+  assertTickerAvailable,
+};
