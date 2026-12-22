@@ -102,8 +102,8 @@ Anyone can submit metadata for an asset via `POST /`, but it is only stored as
 
 Tickers are additionally unique first-come, case-insensitive: a registration
 whose ticker is already held by a different asset is rejected with HTTP 409,
-and a small set of legacy demo tickers is reserved for the seeded entries
-(`RESERVED_TICKERS` in `server.js`).
+and canonical network tickers (`SEQ`, `BTC`, `SBTC`, `tSEQ`, `tBTC`, `tSBTC`)
+alongside the legacy demo tickers are reserved (`RESERVED_TICKERS` in `server.js`).
 
 Entries record the outcome as `verified_chain`, `verified_domain`, and the
 combined `verified` flag. Seeded legacy entries (see below) are stored with
@@ -290,8 +290,9 @@ stay exactly as issued.
 `POST /succeed` takes `{ asset_id, contract, signature }` and requires both
 factors, which is what makes it unsquattable:
 
-1. `signature` is a DER ECDSA signature by the **current** contract's
-   `issuer_pubkey` (which must be a 33-byte compressed key) over the UTF-8
+1. `signature` is a DER ECDSA signature (when the **current** contract's
+   `issuer_pubkey` is a 33-byte compressed key) or a 64-byte BIP340 Schnorr
+   signature (when `issuer_pubkey` is a 32-byte x-only key) over the UTF-8
    message `sequentia-asset-succession:v1:<asset_id>:<contract_hash of the
    new contract>`, hashed with SHA-256;
 2. the **successor's** `entity.domain` serves the usual `.well-known` proof
@@ -303,8 +304,9 @@ and its ticker must be free. On success the entry's `contract` is replaced,
 `origin_contract` keeps the contract as issued, and a record `{ at, from, to,
 message, signature }` is appended to `successions[]`.
 
-`tools/sign-succession.js <asset_id> <new-contract.json> <privkey>` produces
-the signature (the key as 64-hex or WIF; on a shared machine pass it via
+`tools/sign-succession.js [--schnorr] <asset_id> <new-contract.json> <privkey>`
+produces the signature (pass `--schnorr` when the current `issuer_pubkey` is a
+32-byte x-only key; the key as 64-hex or WIF; on a shared machine pass it via
 `SUCCESSION_PRIVKEY` in the environment instead of the command line).
 
 ## Contract templates

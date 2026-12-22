@@ -8,17 +8,20 @@
 // controls the new domain by serving the .well-known proof.
 //
 // Usage:
-//   sign-succession.js <asset_id> <new-contract.json> <privkey>
+//   sign-succession.js [--schnorr] <asset_id> <new-contract.json> <privkey>
 //
 // <privkey> is the issuer's secp256k1 key as 64-hex or WIF. It is read as an
 // argument for convenience in a runbook; on a shared machine prefer piping it
 // in via SUCCESSION_PRIVKEY in the environment instead of the command line,
 // where it would land in shell history.
 //
-// Prints the DER signature as hex, which is what POST /succeed expects.
+// Prints the DER ECDSA signature (default, for a 33-byte compressed
+// issuer_pubkey) or 64-byte BIP340 Schnorr signature (--schnorr, for a 32-byte
+// x-only issuer_pubkey) as hex, which is what POST /succeed expects.
 
 const crypto = require('crypto');
 const fs = require('fs');
+const { schnorrVerify, taggedHash, mul, G, N, bytes32, int } = require('../contracts');
 
 // ---- WIF decoding (base58check), so the key can come straight from a wallet.
 const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
@@ -72,11 +75,35 @@ function sec1FromPrivkey(key32) {
   return der;
 }
 
+function schnorrSign(key32, msg32, aux = crypto.randomBytes(32)) {
+  const d0 = int(key32);
+  if (d0 === 0n || d0 >= N) throw new Error('private key scalar out of range');
+  const Pt = mul(d0, G);
+  const d = Pt[1] % 2n === 0n ? d0 : N - d0;
+  const px = bytes32(Pt[0]);
+  const t = bytes32(d ^ int(taggedHash('BIP0340/aux', aux)));
+  const k0 = int(taggedHash('BIP0340/nonce', Buffer.concat([t, px, msg32]))) % N;
+  if (k0 === 0n) throw new Error('BIP340 nonce generation failed');
+  const R = mul(k0, G);
+  const k = R[1] % 2n === 0n ? k0 : N - k0;
+  const e = int(taggedHash('BIP0340/challenge', Buffer.concat([bytes32(R[0]), px, msg32]))) % N;
+  const sig = Buffer.concat([bytes32(R[0]), bytes32((k + e * d) % N)]);
+  if (!schnorrVerify(px, msg32, sig)) throw new Error('generated BIP340 signature failed self-check');
+  return sig;
+}
+
 function main() {
-  const [assetId, contractFile, keyArg] = process.argv.slice(2);
+  const argv = process.argv.slice(2);
+  let schnorr = false;
+  const positional = [];
+  for (const arg of argv) {
+    if (arg === '--schnorr' || arg === '--bip340') schnorr = true;
+    else positional.push(arg);
+  }
+  const [assetId, contractFile, keyArg] = positional;
   const key = process.env.SUCCESSION_PRIVKEY || keyArg;
   if (!assetId || !contractFile || !key) {
-    console.error('usage: sign-succession.js <asset_id> <new-contract.json> <privkey|WIF>');
+    console.error('usage: sign-succession.js [--schnorr] <asset_id> <new-contract.json> <privkey|WIF>');
     console.error('       (or set SUCCESSION_PRIVKEY and omit the last argument)');
     process.exit(2);
   }
@@ -86,10 +113,19 @@ function main() {
   }
   const contract = JSON.parse(fs.readFileSync(contractFile, 'utf8'));
   const message = `sequentia-asset-succession:v1:${assetId}:${contractHash(contract)}`;
-  const priv = crypto.createPrivateKey({ key: sec1FromPrivkey(privkeyFrom(key)), format: 'der', type: 'sec1' });
-  const sig = crypto.sign('sha256', Buffer.from(message, 'utf8'), priv);
+  const rawKey = privkeyFrom(key);
+  let sig;
+  if (schnorr) {
+    const digest = crypto.createHash('sha256').update(message, 'utf8').digest();
+    sig = schnorrSign(rawKey, digest);
+  } else {
+    const priv = crypto.createPrivateKey({ key: sec1FromPrivkey(rawKey), format: 'der', type: 'sec1' });
+    sig = crypto.sign('sha256', Buffer.from(message, 'utf8'), priv);
+  }
   process.stderr.write(`message: ${message}\n`);
   process.stdout.write(sig.toString('hex') + '\n');
 }
 
-main();
+if (require.main === module) main();
+
+module.exports = { privkeyFrom, sec1FromPrivkey, schnorrSign };

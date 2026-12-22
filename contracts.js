@@ -315,13 +315,15 @@ function init(deps) {
     if (chain.genesis !== null && chain.genesis !== genesis) throw bad(`the template's ${CHAIN} is another chain (${chain.genesis})`);
     let x;
     try { x = reader.derive(d, inst.params, inst.slots || {}); } catch (e) { throw bad(`instance refused: ${e.message}`); }
-    // Only an output the chain has paid is registered, so the index holds
-    // contracts in use and nothing anyone can make up for free.
+    // Only a confirmed output on chain is registered, so the index holds
+    // contracts in use and nothing anyone can claim from the mempool and cancel.
     const scripthash = crypto.createHash('sha256').update(Buffer.from(x.script_pubkey, 'hex')).digest('hex');
     let stats;
     try { stats = JSON.parse(await electrsJson(`/scripthash/${scripthash}`)); } catch (e) { throw httpErr(502, `electrs: ${e.message}`); }
-    const funded = (stats.chain_stats ? stats.chain_stats.funded_txo_count : 0) + (stats.mempool_stats ? stats.mempool_stats.funded_txo_count : 0);
-    if (!funded) throw bad(`no output pays ${x.address[CHAIN]} on this chain`);
+    const funded = (stats && stats.chain_stats && Number.isInteger(stats.chain_stats.funded_txo_count))
+      ? stats.chain_stats.funded_txo_count
+      : 0;
+    if (funded <= 0) throw bad(`no output pays ${x.address[CHAIN]} on this chain`);
     const entry = {
       script_pubkey: x.script_pubkey,
       address: x.address[CHAIN],

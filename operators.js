@@ -161,6 +161,7 @@ function init(deps) {
     let u;
     try { u = new URL(r.api); } catch (e) { throw bad('record.api: not a URL'); }
     if (u.protocol !== 'https:' && !(LOCAL && u.protocol === 'http:')) throw bad('record.api: an https URL, the base wallets are given (`arca create --server`)');
+    if (u.username || u.password) throw bad('record.api: a base URL, without credentials');
     if (r.api.endsWith('/') || u.search || u.hash) throw bad('record.api: a base URL, without a trailing slash, query or fragment');
     if (!Array.isArray(r.assets) || r.assets.length < 1 || r.assets.length > 50) throw bad('record.assets: 1 to 50 assets');
     const seen = new Set();
@@ -223,6 +224,9 @@ function init(deps) {
   // The operator's live info, read through the SSRF guard unless the
   // registry is told its operators are on this machine.
   async function liveInfo(api) {
+    let u;
+    try { u = new URL(api); } catch (e) { throw new Error('bad operator api url'); }
+    if (!LOCAL && u.protocol !== 'https:') throw new Error('operator api requires https');
     const r = await fetchUrl(`${api}/v1/info`, FETCH_MS, { trusted: LOCAL });
     if (r.status !== 200) throw new Error(`GET ${api}/v1/info answered HTTP ${r.status}`);
     try { return JSON.parse(r.body); } catch (e) { throw new Error(`GET ${api}/v1/info: not JSON`); }

@@ -13,7 +13,9 @@ const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
+const { mul, G, bytes32 } = require('../contracts');
+const { schnorrSign } = require('./sign-succession');
 
 const PORT = 3457;
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -153,6 +155,66 @@ async function main() {
     check('the current issuer can', newKey.status === 200, `${newKey.status}`);
     check('every hand-off is kept, not overwritten', newKey.body.successions?.length === 2, `${newKey.body.successions?.length}`);
     check('the original contract survives repeated hand-offs', newKey.body.origin_contract?.ticker === 'USDC.e');
+
+    // Rotate from 33-byte compressed ECDSA key to 32-byte BIP340 x-only key,
+    // then to another 32-byte x-only key (BIP340 Schnorr), then back to 33-byte ECDSA.
+    const xonlySecA = crypto.createHash('sha256').update('smoke-xonly-a').digest();
+    const xonlyPubA = bytes32(mul(BigInt('0x' + xonlySecA.toString('hex')), G)[0]).toString('hex');
+    const xonlySecB = crypto.createHash('sha256').update('smoke-xonly-b').digest();
+    const xonlyPubB = bytes32(mul(BigInt('0x' + xonlySecB.toString('hex')), G)[0]).toString('hex');
+
+    const signSchnorr = (sec32, contract) => {
+      const msg = `sequentia-asset-succession:v1:${assetId}:${contractHash(contract)}`;
+      const digest = crypto.createHash('sha256').update(msg, 'utf8').digest();
+      return schnorrSign(sec32, digest).toString('hex');
+    };
+
+    const fourth = { ...third, ticker: 'USDC3', entity: { domain: 'xonly-a.example.com' }, issuer_pubkey: xonlyPubA };
+    const toXonly = await api('/succeed', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ asset_id: assetId, contract: fourth, signature: sign(issuer.privateKey, fourth) }),
+    });
+    check('33-byte ECDSA issuer can hand off to a 32-byte x-only key', toXonly.status === 200, `${toXonly.status} ${toXonly.body.error ?? ''}`);
+
+    const fifth = { ...fourth, ticker: 'USDC4', entity: { domain: 'xonly-b.example.com' }, issuer_pubkey: xonlyPubB };
+    const wrongXonly = await api('/succeed', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ asset_id: assetId, contract: fifth, signature: signSchnorr(xonlySecB, fifth) }),
+    });
+    check('wrong x-only key cannot authorize succession', wrongXonly.status === 403, `${wrongXonly.status}`);
+
+    const ecdsaOnXonly = await api('/succeed', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ asset_id: assetId, contract: fifth, signature: sign(issuer.privateKey, fifth) }),
+    });
+    check('ECDSA signature against x-only issuer_pubkey is refused', ecdsaOnXonly.status === 403, `${ecdsaOnXonly.status}`);
+
+    const xonlyToXonly = await api('/succeed', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ asset_id: assetId, contract: fifth, signature: signSchnorr(xonlySecA, fifth) }),
+    });
+    check('32-byte x-only issuer can hand off again via BIP340 Schnorr', xonlyToXonly.status === 200, `${xonlyToXonly.status} ${xonlyToXonly.body.error ?? ''}`);
+
+    // Exercise CLI tool with --schnorr for rotating back to a 33-byte compressed key.
+    const sixth = { ...fifth, ticker: 'USDC5', entity: { domain: 'final.example.com' }, issuer_pubkey: compressed(bridge.publicKey) };
+    const contractPath = path.join(DB, 'sixth.json');
+    fs.writeFileSync(contractPath, JSON.stringify(sixth));
+    const cliSig = execFileSync(
+      process.execPath,
+      [path.join(__dirname, 'sign-succession.js'), '--schnorr', assetId, contractPath],
+      { env: { ...process.env, SUCCESSION_PRIVKEY: xonlySecB.toString('hex') }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
+    ).trim();
+    const xonlyToCompressed = await api('/succeed', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ asset_id: assetId, contract: sixth, signature: cliSig }),
+    });
+    check('sign-succession.js --schnorr authorizes x-only to compressed hand-off', xonlyToCompressed.status === 200, `${xonlyToCompressed.status} ${xonlyToCompressed.body.error ?? ''}`);
+    check('full succession chain preserved across 5 rotations', xonlyToCompressed.body.successions?.length === 5, `${xonlyToCompressed.body.successions?.length}`);
   } finally {
     srv.kill();
     await done;
