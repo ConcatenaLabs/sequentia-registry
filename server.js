@@ -878,6 +878,7 @@ function loadSeed() {
       issuance_txid: s.issuance_txid || null, verified: wantVerified, verified_chain: false,
       verified_domain: false, legacy: true, proof_url: null,
       verified_by: wantVerified ? 'operator' : null,
+      ...(s.supervision ? { supervision: s.supervision } : {}),
     });
     n++;
   }

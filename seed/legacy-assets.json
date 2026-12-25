@@ -37,6 +37,47 @@
     "contract": { "name": "Crude Oil (barrel)", "ticker": "OILX", "precision": 8, "entity": { "domain": "sequentia.io" }, "issuer_pubkey": "020000000000000000000000000000000000000000000000000000000000000000", "version": 0 }
   },
   {
+    "_comment": "Compages-bridged testnet stablecoins (issued at block 96,277 with real on-chain contract_hash commitments to entity.domain = bridge.sequentia.io). Operator-verified on testnet while bridge.sequentia.io has no .well-known proof host; existing DB records retain their on-chain supervision metadata.",
+    "asset_id": "9121a8204fda7aab6108b8e09b3a07aa5b7858df7b536393a5a8d636801aebfa",
+    "issuance_txid": "e810128321d4b4d02d2fb9b9044fbdcb352febbd6085c9a437be2c1ce1c5703b",
+    "operator_verified": true,
+    "contract": {
+      "name": "Bridged USDC (Compages)",
+      "ticker": "USDC.e",
+      "precision": 6,
+      "entity": { "domain": "bridge.sequentia.io" },
+      "issuer_pubkey": "039ef59e324669b26c17bdc9c03525c101b4ec5a6c8102f7b97b36ffe19a2e437c",
+      "version": 0
+    },
+    "supervision": {
+      "supervised": true,
+      "version": 1,
+      "operational_key": "61c3b2283bb94a128779d5a57573692ce5f44006ba76ce093d3d582ae2eb8da2",
+      "recovery_key": "120ac8e105e6ee9b6944db7be4cf0999d07bc04d8f6adf3fb28b1995f1ac9ab9",
+      "pause_allowed": true
+    }
+  },
+  {
+    "asset_id": "d1bb6f4d0d12dde93405c23da8da38c6d00270930d75b7cdcb91ad8f0646efef",
+    "issuance_txid": "9fe8285c984d2e9e62319551049ce17c85582a50eb2f4b4eaf221ac66d3433b4",
+    "operator_verified": true,
+    "contract": {
+      "name": "Bridged EURC (Compages)",
+      "ticker": "EURC.e",
+      "precision": 6,
+      "entity": { "domain": "bridge.sequentia.io" },
+      "issuer_pubkey": "039ef59e324669b26c17bdc9c03525c101b4ec5a6c8102f7b97b36ffe19a2e437c",
+      "version": 0
+    },
+    "supervision": {
+      "supervised": true,
+      "version": 1,
+      "operational_key": "186c46cb571c1df336bfc576a984c548ead7cda07e9a8443d165c2acfefab7ee",
+      "recovery_key": "6c9f59ad55a6106e7d9753c9258ebb06766ad4aa338e60c492fa499f04833266",
+      "pause_allowed": true
+    }
+  },
+  {
     "_comment": "OpenAMP restricted asset (issuer-governed). Its on-chain contract_hash commits to the openamp block including policy_pubkey; wallets verify the asset->policy binding against the policy server at policy_endpoints, which returns the exact on-chain contract. This registry entry is for discovery.",
     "asset_id": "8d1dbf45af45dd18eac10215efb86386695b9c4122ce6f4c18e03fea155e86c7",
     "contract": {
