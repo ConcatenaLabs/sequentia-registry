@@ -37,9 +37,10 @@
     "contract": { "name": "Crude Oil (barrel)", "ticker": "OILX", "precision": 8, "entity": { "domain": "sequentia.io" }, "issuer_pubkey": "020000000000000000000000000000000000000000000000000000000000000000", "version": 0 }
   },
   {
-    "_comment": "Compages-bridged testnet stablecoins (issued at block 96,277 with real on-chain contract_hash commitments to entity.domain = bridge.sequentia.io). Operator-verified on testnet while bridge.sequentia.io has no .well-known proof host; existing DB records retain their on-chain supervision metadata.",
-    "asset_id": "9121a8204fda7aab6108b8e09b3a07aa5b7858df7b536393a5a8d636801aebfa",
-    "issuance_txid": "e810128321d4b4d02d2fb9b9044fbdcb352febbd6085c9a437be2c1ce1c5703b",
+    "_comment": "Compages-bridged testnet stablecoins (with real on-chain contract_hash commitments to entity.domain = bridge.sequentia.io; USDC.e re-issued with 100M/day Simplicity mint-limiter at tx bf1c7b33...). Operator-verified on testnet while bridge.sequentia.io has no .well-known proof host; existing DB records retain their on-chain supervision metadata.",
+    "asset_id": "4fbf24f5debf41e09b4103957b4510fb2bacf558b373a0b20b0f8be5b137d536",
+    "issuance_txid": "bf1c7b33701ae1bf3f78542186147c5cff027b4ee2574a011159ee88734cae66",
+    "replaces": ["9121a8204fda7aab6108b8e09b3a07aa5b7858df7b536393a5a8d636801aebfa"],
     "operator_verified": true,
     "contract": {
       "name": "Bridged USDC (Compages)",
