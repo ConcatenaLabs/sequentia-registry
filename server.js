@@ -871,6 +871,20 @@ function loadSeed() {
     // well-formed shape and ticker uniqueness (HIGH-4) so a seed can't squat a
     // ticker already owned by a different asset.
     if (!s.contract || typeof s.contract.ticker !== 'string') { console.error(`[registry] seed ${s.asset_id} invalid: missing ticker`); continue; }
+    if (Array.isArray(s.replaces)) {
+      for (const oldId of s.replaces) {
+        if (typeof oldId !== 'string' || !ASSET_RE.test(oldId) || oldId === s.asset_id) continue;
+        const oldEntry = readEntry(oldId);
+        if (oldEntry && oldEntry.legacy && !oldEntry.verified_chain) {
+          try {
+            fs.unlinkSync(path.join(DB_DIR, `${oldId}.json`));
+            console.log(`[registry] retired superseded legacy seed ${oldId} -> ${s.asset_id} (${s.contract.ticker})`);
+          } catch (e) {
+            console.error(`[registry] failed retiring superseded seed ${oldId}:`, e.message);
+          }
+        }
+      }
+    }
     const owner = tickerOwner(s.contract.ticker);
     if (owner && owner !== s.asset_id) { console.error(`[registry] seed ${s.asset_id} skipped: ticker '${s.contract.ticker}' already held by ${owner}`); continue; }
     writeEntry({
